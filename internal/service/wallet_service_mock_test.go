@@ -91,7 +91,7 @@ func TestWalletService_TopUp_UpdateBalanceError(t *testing.T) {
 	repo := &errorWalletRepo{updateBalanceErr: errors.New("write failed")}
 	svc := NewWalletService(repo, &errorTxnRepo{}, &noopIdempotencyStore{})
 
-	_, err := svc.TopUp(context.Background(), "w1", 10000)
+	_, _, err := svc.TopUp(context.Background(), "w1", 10000, "topup-1")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "topup update balance")
 }
@@ -101,7 +101,7 @@ func TestWalletService_TopUp_TxnCreateError(t *testing.T) {
 	txnRepo := &errorTxnRepo{createErr: errors.New("txn write failed")}
 	svc := NewWalletService(repo, txnRepo, &noopIdempotencyStore{})
 
-	_, err := svc.TopUp(context.Background(), "w1", 10000)
+	_, _, err := svc.TopUp(context.Background(), "w1", 10000, "topup-1")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "topup create transaction")
 }
@@ -110,7 +110,7 @@ func TestWalletService_TopUp_GetWalletError(t *testing.T) {
 	repo := &errorWalletRepo{getByIDErr: domain.ErrWalletNotFound}
 	svc := NewWalletService(repo, &errorTxnRepo{}, &noopIdempotencyStore{})
 
-	_, err := svc.TopUp(context.Background(), "nonexistent", 10000)
+	_, _, err := svc.TopUp(context.Background(), "nonexistent", 10000, "topup-1")
 	assert.Error(t, err)
 	assert.ErrorIs(t, err, domain.ErrWalletNotFound)
 }

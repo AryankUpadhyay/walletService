@@ -38,6 +38,7 @@ func validateRupeeAmount(amount float64) (int64, string, bool) {
 // CreateWalletRequest is the request body for POST /wallets.
 type CreateWalletRequest struct {
 	CustomerName string `json:"customer_name"`
+	// for now we only support creating wallets with a customer name, but this can be extended in the future.
 }
 
 // TopUpRequest is the request body for POST /wallets/:id/topup.
@@ -86,7 +87,7 @@ type DeductResponse struct {
 
 // TopUpResponse is the response body for POST /wallets/:id/topup.
 type TopUpResponse struct {
-	Transaction *TransactionResponse `json:"transaction"`
+	Transaction *TransactionResponse `json:"transaction,omitempty"`
 	Message     string               `json:"message"`
 }
 
@@ -123,6 +124,8 @@ func (h *WalletHandler) CreateWallet(w http.ResponseWriter, r *http.Request) {
 	wallet, err := h.svc.CreateWallet(r.Context(), req.CustomerName)
 	if err != nil {
 		handleServiceError(w, err)
+		logger := slog.With("customer_name", req.CustomerName, "error while creating wallet", err)
+		logger.Error("create wallet: failed to create wallet")
 		return
 	}
 
@@ -144,6 +147,12 @@ func (h *WalletHandler) CreateWallet(w http.ResponseWriter, r *http.Request) {
 // TopUp handles POST /wallets/:id/topup.
 func (h *WalletHandler) TopUp(w http.ResponseWriter, r *http.Request) {
 	walletID := chi.URLParam(r, "id")
+	idempotencyKey := r.Header.Get("Idempotency-Key")
+	if idempotencyKey == "" {
+		slog.Warn("topup: missing idempotency key", "wallet_id", walletID)
+		writeError(w, http.StatusBadRequest, "missing_idempotency_key", "Idempotency-Key header is required")
+		return
+	}
 
 	var req TopUpRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -166,9 +175,13 @@ func (h *WalletHandler) TopUp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	txn, err := h.svc.TopUp(r.Context(), walletID, amountPaise)
+	txn, isReplay, err := h.svc.TopUp(r.Context(), walletID, amountPaise, idempotencyKey)
 	if err != nil {
 		handleServiceError(w, err)
+		return
+	}
+	if isReplay {
+		writeJSON(w, http.StatusOK, TopUpResponse{Message: "Top-up already processed (idempotent replay)"})
 		return
 	}
 

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -97,13 +98,27 @@ func createWallet(t *testing.T, baseURL, name string) string {
 }
 
 // topUp is a helper that tops up a wallet.
+var topUpRequestSequence int64
+
 func topUp(t *testing.T, baseURL, walletID string, amount float64) {
 	t.Helper()
+	resp, _ := topUpWithKey(t, baseURL, walletID, amount, fmt.Sprintf("topup-%d", atomic.AddInt64(&topUpRequestSequence, 1)))
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+}
+
+func topUpWithKey(t *testing.T, baseURL, walletID string, amount float64, idempotencyKey string) (*http.Response, []byte) {
+	t.Helper()
 	body := fmt.Sprintf(`{"amount":%v}`, amount)
-	resp, err := http.Post(baseURL+"/wallets/"+walletID+"/topup", "application/json", bytes.NewBufferString(body))
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/wallets/"+walletID+"/topup", bytes.NewBufferString(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", idempotencyKey)
+	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
-	require.Equal(t, http.StatusOK, resp.StatusCode)
+	responseBody, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp, responseBody
 }
 
 // getBalance is a helper that returns the wallet balance.
@@ -214,6 +229,25 @@ func TestIntegration_Idempotency_SameKey_DeductsOnce(t *testing.T) {
 	assert.Equal(t, 200.0, balance)
 }
 
+func TestIntegration_Idempotency_SameKey_TopsUpOnce(t *testing.T) {
+	server := setupServer(t)
+	walletID := createWallet(t, server.URL, "Topup Idempotency")
+
+	resp1, body1 := topUpWithKey(t, server.URL, walletID, 300, "payment-abc")
+	assert.Equal(t, http.StatusOK, resp1.StatusCode)
+	var tr1 topUpResponse
+	json.Unmarshal(body1, &tr1)
+	assert.Equal(t, "Top-up successful", tr1.Message)
+
+	resp2, body2 := topUpWithKey(t, server.URL, walletID, 300, "payment-abc")
+	assert.Equal(t, http.StatusOK, resp2.StatusCode)
+	var tr2 topUpResponse
+	json.Unmarshal(body2, &tr2)
+	assert.Contains(t, tr2.Message, "idempotent")
+
+	assert.Equal(t, 300.0, getBalance(t, server.URL, walletID))
+}
+
 func TestIntegration_Idempotency_DifferentKeys_DeductsTwice(t *testing.T) {
 	server := setupServer(t)
 
@@ -287,7 +321,11 @@ func TestIntegration_WalletNotFound_AllEndpoints(t *testing.T) {
 
 	t.Run("topup", func(t *testing.T) {
 		body := `{"amount":100}`
-		resp, err := http.Post(server.URL+"/wallets/"+fakeID+"/topup", "application/json", bytes.NewBufferString(body))
+		req, err := http.NewRequest(http.MethodPost, server.URL+"/wallets/"+fakeID+"/topup", bytes.NewBufferString(body))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", "topup-not-found")
+		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
 		defer resp.Body.Close()
 		assert.Equal(t, http.StatusNotFound, resp.StatusCode)
@@ -374,7 +412,11 @@ func TestIntegration_InvalidTopupAmount(t *testing.T) {
 
 	t.Run("negative amount", func(t *testing.T) {
 		body := `{"amount":-100}`
-		resp, err := http.Post(server.URL+"/wallets/"+walletID+"/topup", "application/json", bytes.NewBufferString(body))
+		req, err := http.NewRequest(http.MethodPost, server.URL+"/wallets/"+walletID+"/topup", bytes.NewBufferString(body))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", "topup-invalid-negative")
+		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
 		defer resp.Body.Close()
 		assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
@@ -382,7 +424,11 @@ func TestIntegration_InvalidTopupAmount(t *testing.T) {
 
 	t.Run("zero amount", func(t *testing.T) {
 		body := `{"amount":0}`
-		resp, err := http.Post(server.URL+"/wallets/"+walletID+"/topup", "application/json", bytes.NewBufferString(body))
+		req, err := http.NewRequest(http.MethodPost, server.URL+"/wallets/"+walletID+"/topup", bytes.NewBufferString(body))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", "topup-invalid-zero")
+		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
 		defer resp.Body.Close()
 		assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
@@ -456,7 +502,6 @@ func TestIntegration_ConcurrentSameIdempotencyKey_DeductsOnce(t *testing.T) {
 	balance := getBalance(t, server.URL, walletID)
 	assert.Equal(t, 400.0, balance, "balance should reflect exactly one deduction")
 }
-
 
 func TestIntegration_FullOrderLifecycle(t *testing.T) {
 	// This test simulates the full Order Service interaction pattern:

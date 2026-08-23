@@ -28,7 +28,7 @@ type TransactionRepository interface {
 }
 
 // IdempotencyStore defines the contract for idempotency key storage.
-// Used to ensure that retried deduct requests are not processed more than once.
+// Used to ensure that retried money-movement requests are not processed more than once.
 type IdempotencyStore interface {
 	// Get retrieves an idempotency record by key.
 	// Returns the record, true if found, or nil, false if not found.

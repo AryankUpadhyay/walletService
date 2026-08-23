@@ -95,6 +95,7 @@ func TestHandler_TopUp(t *testing.T) {
 		body := `{"amount":500}`
 		req := httptest.NewRequest("POST", "/wallets/"+walletID+"/topup", bytes.NewBufferString(body))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", "topup-success")
 		w := httptest.NewRecorder()
 
 		router.ServeHTTP(w, req)
@@ -112,6 +113,7 @@ func TestHandler_TopUp(t *testing.T) {
 		body := `{"amount":-100}`
 		req := httptest.NewRequest("POST", "/wallets/"+walletID+"/topup", bytes.NewBufferString(body))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", "topup-negative")
 		w := httptest.NewRecorder()
 
 		router.ServeHTTP(w, req)
@@ -123,6 +125,7 @@ func TestHandler_TopUp(t *testing.T) {
 		body := `{"amount":0}`
 		req := httptest.NewRequest("POST", "/wallets/"+walletID+"/topup", bytes.NewBufferString(body))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", "topup-zero")
 		w := httptest.NewRecorder()
 
 		router.ServeHTTP(w, req)
@@ -138,6 +141,7 @@ func TestHandler_TopUp(t *testing.T) {
 		body := `{"amount":0.001}`
 		req := httptest.NewRequest("POST", "/wallets/"+walletID+"/topup", bytes.NewBufferString(body))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", "topup-subpaisa")
 		w := httptest.NewRecorder()
 
 		router.ServeHTTP(w, req)
@@ -153,6 +157,7 @@ func TestHandler_TopUp(t *testing.T) {
 		body := `{"amount":0.01}`
 		req := httptest.NewRequest("POST", "/wallets/"+walletID+"/topup", bytes.NewBufferString(body))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", "topup-minimum")
 		w := httptest.NewRecorder()
 
 		router.ServeHTTP(w, req)
@@ -164,6 +169,7 @@ func TestHandler_TopUp(t *testing.T) {
 		body := `{"amount":100}`
 		req := httptest.NewRequest("POST", "/wallets/nonexistent/topup", bytes.NewBufferString(body))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", "topup-not-found")
 		w := httptest.NewRecorder()
 
 		router.ServeHTTP(w, req)
@@ -180,6 +186,7 @@ func TestHandler_Deduct(t *testing.T) {
 	topupBody := `{"amount":500}`
 	topupReq := httptest.NewRequest("POST", "/wallets/"+walletID+"/topup", bytes.NewBufferString(topupBody))
 	topupReq.Header.Set("Content-Type", "application/json")
+	topupReq.Header.Set("Idempotency-Key", "topup-deduct-test")
 	topupW := httptest.NewRecorder()
 	router.ServeHTTP(topupW, topupReq)
 	require.Equal(t, http.StatusOK, topupW.Code)
@@ -233,6 +240,7 @@ func TestHandler_Deduct(t *testing.T) {
 		topBody := `{"amount":50}`
 		tr := httptest.NewRequest("POST", "/wallets/"+w2ID+"/topup", bytes.NewBufferString(topBody))
 		tr.Header.Set("Content-Type", "application/json")
+		tr.Header.Set("Idempotency-Key", "topup-low-balance")
 		tw := httptest.NewRecorder()
 		router.ServeHTTP(tw, tr)
 
@@ -319,6 +327,7 @@ func TestHandler_GetBalance(t *testing.T) {
 		body := `{"amount":250.50}`
 		topReq := httptest.NewRequest("POST", "/wallets/"+walletID+"/topup", bytes.NewBufferString(body))
 		topReq.Header.Set("Content-Type", "application/json")
+		topReq.Header.Set("Idempotency-Key", "topup-history")
 		tw := httptest.NewRecorder()
 		router.ServeHTTP(tw, topReq)
 
@@ -365,6 +374,7 @@ func TestHandler_GetTransactions(t *testing.T) {
 		topBody := `{"amount":500}`
 		topReq := httptest.NewRequest("POST", "/wallets/"+walletID+"/topup", bytes.NewBufferString(topBody))
 		topReq.Header.Set("Content-Type", "application/json")
+		topReq.Header.Set("Idempotency-Key", "topup-transactions")
 		tw := httptest.NewRecorder()
 		router.ServeHTTP(tw, topReq)
 
@@ -419,11 +429,11 @@ func TestHandler_HealthCheck(t *testing.T) {
 // --- Mock WalletService for testing error mapping ---
 
 type mockWalletService struct {
-	createWalletErr     error
-	topUpErr            error
-	deductErr           error
-	getBalanceErr       error
-	getTransactionsErr  error
+	createWalletErr    error
+	topUpErr           error
+	deductErr          error
+	getBalanceErr      error
+	getTransactionsErr error
 }
 
 func (m *mockWalletService) CreateWallet(_ context.Context, _ string) (*domain.Wallet, error) {
@@ -433,11 +443,11 @@ func (m *mockWalletService) CreateWallet(_ context.Context, _ string) (*domain.W
 	return &domain.Wallet{ID: "mock-id", CustomerName: "Mock"}, nil
 }
 
-func (m *mockWalletService) TopUp(_ context.Context, _ string, _ int64) (*domain.Transaction, error) {
+func (m *mockWalletService) TopUp(_ context.Context, _ string, _ int64, _ string) (*domain.Transaction, bool, error) {
 	if m.topUpErr != nil {
-		return nil, m.topUpErr
+		return nil, false, m.topUpErr
 	}
-	return &domain.Transaction{ID: "t-mock", WalletID: "mock-id", Amount: 10000, Type: domain.TransactionTypeCredit}, nil
+	return &domain.Transaction{ID: "t-mock", WalletID: "mock-id", Amount: 10000, Type: domain.TransactionTypeCredit}, false, nil
 }
 
 func (m *mockWalletService) Deduct(_ context.Context, _ string, _ int64, _ string) (*domain.Transaction, bool, error) {
@@ -501,6 +511,7 @@ func TestHandler_ErrorMapping_InvalidAmount_TopUp(t *testing.T) {
 	body := `{"amount":100}`
 	req := httptest.NewRequest("POST", "/wallets/some-id/topup", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", "topup-error-mapping")
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 
@@ -579,6 +590,7 @@ func TestHandler_TopUp_InvalidJSON(t *testing.T) {
 
 	req := httptest.NewRequest("POST", "/wallets/"+walletID+"/topup", bytes.NewBufferString("broken"))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", "topup-invalid-json")
 	w := httptest.NewRecorder()
 
 	router.ServeHTTP(w, req)
@@ -600,4 +612,3 @@ func TestHandler_Deduct_NegativeAmount(t *testing.T) {
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
-

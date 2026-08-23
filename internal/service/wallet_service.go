@@ -21,8 +21,9 @@ type WalletService interface {
 	// CreateWallet creates a new wallet for a customer with zero balance.
 	CreateWallet(ctx context.Context, customerName string) (*domain.Wallet, error)
 
-	// TopUp adds funds (in paise) to an existing wallet.
-	TopUp(ctx context.Context, walletID string, amountPaise int64) (*domain.Transaction, error)
+	// TopUp adds funds (in paise) to an existing wallet. Retries with the same
+	// idempotency key do not credit the wallet again.
+	TopUp(ctx context.Context, walletID string, amountPaise int64, idempotencyKey string) (*domain.Transaction, bool, error)
 
 	// Deduct removes funds (in paise) from an existing wallet.
 	// Idempotency is enforced via the idempotencyKey: retries with the same key
@@ -68,10 +69,11 @@ func (s *walletServiceImpl) getWalletMutex(walletID string) *sync.Mutex {
 	return mu.(*sync.Mutex)
 }
 
-// scopedIdempotencyKey returns an idempotency key scoped to a specific wallet.
-// This prevents collisions when the same idempotency key is used across different wallets.
-func scopedIdempotencyKey(walletID, key string) string {
-	return walletID + ":" + key
+// scopedIdempotencyKey scopes a key to both the wallet and operation. This
+// prevents collisions across wallets and between a top-up and deduction that
+// happen to use the same caller-provided key.
+func scopedIdempotencyKey(operation, walletID, key string) string {
+	return operation + ":" + walletID + ":" + key
 }
 
 func (s *walletServiceImpl) CreateWallet(ctx context.Context, customerName string) (*domain.Wallet, error) {
@@ -105,13 +107,18 @@ func (s *walletServiceImpl) CreateWallet(ctx context.Context, customerName strin
 	return wallet, nil
 }
 
-func (s *walletServiceImpl) TopUp(ctx context.Context, walletID string, amountPaise int64) (*domain.Transaction, error) {
+func (s *walletServiceImpl) TopUp(ctx context.Context, walletID string, amountPaise int64, idempotencyKey string) (*domain.Transaction, bool, error) {
+	if idempotencyKey == "" {
+		slog.Warn("topup failed: missing idempotency key", "wallet_id", walletID)
+		return nil, false, domain.ErrMissingIdempotencyKey
+	}
+
 	if amountPaise <= 0 {
 		slog.Warn("topup failed: invalid amount",
 			"wallet_id", walletID,
 			"amount_paise", amountPaise,
 		)
-		return nil, domain.ErrInvalidAmount
+		return nil, false, domain.ErrInvalidAmount
 	}
 
 	// Acquire per-wallet lock for atomic read-modify-write.
@@ -119,13 +126,33 @@ func (s *walletServiceImpl) TopUp(ctx context.Context, walletID string, amountPa
 	mu.Lock()
 	defer mu.Unlock()
 
+	// Check within the wallet lock so simultaneous requests with the same key
+	// cannot both credit the balance before either records the key.
+	scopedKey := scopedIdempotencyKey("topup", walletID, idempotencyKey)
+	_, found, err := s.idempotencyStr.Get(ctx, scopedKey)
+	if err != nil {
+		slog.Error("topup failed: idempotency store lookup error",
+			"wallet_id", walletID,
+			"idempotency_key", idempotencyKey,
+			"error", err,
+		)
+		return nil, false, fmt.Errorf("topup check idempotency: %w", err)
+	}
+	if found {
+		slog.Info("topup: idempotent replay detected",
+			"wallet_id", walletID,
+			"idempotency_key", idempotencyKey,
+		)
+		return nil, true, nil
+	}
+
 	wallet, err := s.walletRepo.GetByID(ctx, walletID)
 	if err != nil {
 		slog.Error("topup failed: wallet lookup error",
 			"wallet_id", walletID,
 			"error", err,
 		)
-		return nil, fmt.Errorf("topup get wallet: %w", err)
+		return nil, false, fmt.Errorf("topup get wallet: %w", err)
 	}
 
 	newBalance := wallet.Balance + amountPaise
@@ -135,7 +162,7 @@ func (s *walletServiceImpl) TopUp(ctx context.Context, walletID string, amountPa
 			"amount_paise", amountPaise,
 			"error", err,
 		)
-		return nil, fmt.Errorf("topup update balance: %w", err)
+		return nil, false, fmt.Errorf("topup update balance: %w", err)
 	}
 
 	txn := &domain.Transaction{
@@ -144,7 +171,7 @@ func (s *walletServiceImpl) TopUp(ctx context.Context, walletID string, amountPa
 		Amount:      amountPaise,
 		Type:        domain.TransactionTypeCredit,
 		Description: "Wallet top-up",
-		ReferenceID: uuid.New().String(),
+		ReferenceID: idempotencyKey,
 		CreatedAt:   time.Now(),
 	}
 
@@ -162,7 +189,24 @@ func (s *walletServiceImpl) TopUp(ctx context.Context, walletID string, amountPa
 				"error", rbErr,
 			)
 		}
-		return nil, fmt.Errorf("topup create transaction: %w", err)
+		return nil, false, fmt.Errorf("topup create transaction: %w", err)
+	}
+
+	// Persist the key only after the balance and ledger entry succeed. The
+	// record makes future retries a no-op.
+	idempRecord := &domain.IdempotencyRecord{
+		StatusCode:   200,
+		ResponseBody: []byte(txn.ID),
+		CreatedAt:    time.Now(),
+	}
+	if err := s.idempotencyStr.Set(ctx, scopedKey, idempRecord); err != nil {
+		// The credit has already been applied. Keep the successful response but
+		// surface the operational risk in logs.
+		slog.Warn("topup: failed to store idempotency record",
+			"wallet_id", walletID,
+			"idempotency_key", idempotencyKey,
+			"error", err,
+		)
 	}
 
 	slog.Info("topup successful",
@@ -171,7 +215,7 @@ func (s *walletServiceImpl) TopUp(ctx context.Context, walletID string, amountPa
 		"new_balance_paise", newBalance,
 		"transaction_id", txn.ID,
 	)
-	return txn, nil
+	return txn, false, nil
 }
 
 func (s *walletServiceImpl) Deduct(ctx context.Context, walletID string, amountPaise int64, idempotencyKey string) (*domain.Transaction, bool, error) {
@@ -201,7 +245,7 @@ func (s *walletServiceImpl) Deduct(ctx context.Context, walletID string, amountP
 
 	// Check idempotency store — now inside the lock, so concurrent retries
 	// are serialized and only one can pass this check.
-	scopedKey := scopedIdempotencyKey(walletID, idempotencyKey)
+	scopedKey := scopedIdempotencyKey("deduct", walletID, idempotencyKey)
 	_, found, err := s.idempotencyStr.Get(ctx, scopedKey)
 	if err != nil {
 		slog.Error("deduct failed: idempotency store lookup error",

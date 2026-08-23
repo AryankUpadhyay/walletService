@@ -138,7 +138,13 @@ func createWallet(baseURL, name string) string {
 
 func topUp(baseURL, walletID string, amount float64) {
 	body := fmt.Sprintf(`{"amount":%v}`, amount)
-	resp, err := http.Post(baseURL+"/wallets/"+walletID+"/topup", "application/json", bytes.NewBufferString(body))
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/wallets/"+walletID+"/topup", bytes.NewBufferString(body))
+	if err != nil {
+		log.Fatalf("Failed to build top-up request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", "topup-"+walletID)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		log.Fatalf("Failed to top up: %v", err)
 	}

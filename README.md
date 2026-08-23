@@ -21,14 +21,14 @@ The Wallet Service owns balances, records every money movement, and enforces the
 └──────────────────────┬───────────────────────────────────────────┘
                        │
 ┌──────────────────────▼───────────────────────────────────────────┐
-│                    internal/handler/                              │
+│                    internal/handler/                             │
 │            HTTP Transport (chi router, DTOs)                     │
 │         Maps domain errors → HTTP status codes                   │
 │         Depends on: service.WalletService (interface)            │
 └──────────────────────┬───────────────────────────────────────────┘
                        │
 ┌──────────────────────▼───────────────────────────────────────────┐
-│                    internal/service/                              │
+│                    internal/service/                             │
 │              Business Logic & Orchestration                      │
 │         Enforces balance constraint, idempotency                 │
 │         Depends on: domain.{WalletRepository,                    │
@@ -36,7 +36,7 @@ The Wallet Service owns balances, records every money movement, and enforces the
 └──────────────────────┬───────────────────────────────────────────┘
                        │
 ┌──────────────────────▼───────────────────────────────────────────┐
-│                    internal/domain/                               │
+│                    internal/domain/                              │
 │             Entities, Errors, Repository Interfaces              │
 │                   Zero external dependencies                     │
 └──────────────────────────────────────────────────────────────────┘
@@ -54,7 +54,7 @@ The Wallet Service owns balances, records every money movement, and enforces the
 | Method | Endpoint | Description |
 |---|---|---|
 | `POST` | `/wallets` | Create a new wallet |
-| `POST` | `/wallets/:id/topup` | Add funds (amount in rupees) |
+| `POST` | `/wallets/:id/topup` | Add funds (requires `Idempotency-Key` header) |
 | `POST` | `/wallets/:id/deduct` | Deduct funds (requires `Idempotency-Key` header) |
 | `GET`  | `/wallets/:id/balance` | Get current balance |
 | `GET`  | `/wallets/:id/transactions` | Get transaction history |
@@ -71,6 +71,7 @@ curl -X POST http://localhost:8080/wallets \
 # Top up ₹500
 curl -X POST http://localhost:8080/wallets/{id}/topup \
   -H "Content-Type: application/json" \
+  -H "Idempotency-Key: topup-12345" \
   -d '{"amount": 500}'
 
 # Deduct ₹100 (order placement)
@@ -94,11 +95,11 @@ All internal balance and amount calculations use **int64 paise** (1 rupee = 100 
 
 ### 2. Idempotency via `Idempotency-Key` Header
 
-The `/deduct` endpoint requires an `Idempotency-Key` header (typically the Order ID). If the same key is sent twice:
-- First request: processes the deduction, stores the key
-- Subsequent requests: returns `200 OK` with a "replay" message, balance unchanged
+The `/topup` and `/deduct` endpoints require an `Idempotency-Key` header (typically a payment or order ID). If the same key is sent twice for the same wallet and operation:
+- First request: processes the money movement and stores the key
+- Subsequent requests: return `200 OK` with a "replay" message, balance unchanged
 
-This prevents double-deductions when the Order Service retries failed network calls.
+This prevents duplicate credits or debits when a caller retries after a failed network call.
 
 ### 3. Per-Wallet Mutex for Atomicity
 

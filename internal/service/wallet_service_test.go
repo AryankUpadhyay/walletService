@@ -55,8 +55,9 @@ func TestWalletService_TopUp(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		wallet, _ := svc.CreateWallet(ctx, "Alice")
 
-		txn, err := svc.TopUp(ctx, wallet.ID, 50000) // ₹500
+		txn, isReplay, err := svc.TopUp(ctx, wallet.ID, 50000, "topup-1") // ₹500
 		require.NoError(t, err)
+		assert.False(t, isReplay)
 		assert.NotEmpty(t, txn.ID)
 		assert.Equal(t, wallet.ID, txn.WalletID)
 		assert.Equal(t, int64(50000), txn.Amount)
@@ -69,28 +70,54 @@ func TestWalletService_TopUp(t *testing.T) {
 	t.Run("multiple topups accumulate", func(t *testing.T) {
 		wallet, _ := svc.CreateWallet(ctx, "Bob")
 
-		svc.TopUp(ctx, wallet.ID, 10000)
-		svc.TopUp(ctx, wallet.ID, 20000)
-		svc.TopUp(ctx, wallet.ID, 30000)
+		svc.TopUp(ctx, wallet.ID, 10000, "topup-1")
+		svc.TopUp(ctx, wallet.ID, 20000, "topup-2")
+		svc.TopUp(ctx, wallet.ID, 30000, "topup-3")
 
 		balance, _ := svc.GetBalance(ctx, wallet.ID)
 		assert.Equal(t, int64(60000), balance)
 	})
 
+	t.Run("same idempotency key credits once", func(t *testing.T) {
+		wallet, _ := svc.CreateWallet(ctx, "Idempotent topup")
+
+		firstTxn, isReplay, err := svc.TopUp(ctx, wallet.ID, 10000, "topup-duplicate")
+		require.NoError(t, err)
+		assert.False(t, isReplay)
+		require.NotNil(t, firstTxn)
+
+		replayTxn, isReplay, err := svc.TopUp(ctx, wallet.ID, 10000, "topup-duplicate")
+		require.NoError(t, err)
+		assert.True(t, isReplay)
+		assert.Nil(t, replayTxn)
+
+		balance, _ := svc.GetBalance(ctx, wallet.ID)
+		assert.Equal(t, int64(10000), balance)
+		transactions, _ := svc.GetTransactions(ctx, wallet.ID)
+		assert.Len(t, transactions, 1)
+		assert.Equal(t, "topup-duplicate", transactions[0].ReferenceID)
+	})
+
+	t.Run("missing idempotency key returns error", func(t *testing.T) {
+		wallet, _ := svc.CreateWallet(ctx, "Missing topup key")
+		_, _, err := svc.TopUp(ctx, wallet.ID, 10000, "")
+		assert.ErrorIs(t, err, domain.ErrMissingIdempotencyKey)
+	})
+
 	t.Run("zero amount returns error", func(t *testing.T) {
 		wallet, _ := svc.CreateWallet(ctx, "Carol")
-		_, err := svc.TopUp(ctx, wallet.ID, 0)
+		_, _, err := svc.TopUp(ctx, wallet.ID, 0, "topup-1")
 		assert.ErrorIs(t, err, domain.ErrInvalidAmount)
 	})
 
 	t.Run("negative amount returns error", func(t *testing.T) {
 		wallet, _ := svc.CreateWallet(ctx, "Dave")
-		_, err := svc.TopUp(ctx, wallet.ID, -5000)
+		_, _, err := svc.TopUp(ctx, wallet.ID, -5000, "topup-1")
 		assert.ErrorIs(t, err, domain.ErrInvalidAmount)
 	})
 
 	t.Run("wallet not found returns error", func(t *testing.T) {
-		_, err := svc.TopUp(ctx, "nonexistent", 10000)
+		_, _, err := svc.TopUp(ctx, "nonexistent", 10000, "topup-1")
 		assert.ErrorIs(t, err, domain.ErrWalletNotFound)
 	})
 }
@@ -101,7 +128,7 @@ func TestWalletService_Deduct(t *testing.T) {
 
 	t.Run("success", func(t *testing.T) {
 		wallet, _ := svc.CreateWallet(ctx, "Alice")
-		svc.TopUp(ctx, wallet.ID, 20000) // ₹200
+		svc.TopUp(ctx, wallet.ID, 20000, "topup-1") // ₹200
 
 		txn, isReplay, err := svc.Deduct(ctx, wallet.ID, 10000, "idem-1") // ₹100
 		require.NoError(t, err)
@@ -116,7 +143,7 @@ func TestWalletService_Deduct(t *testing.T) {
 
 	t.Run("insufficient balance", func(t *testing.T) {
 		wallet, _ := svc.CreateWallet(ctx, "Bob")
-		svc.TopUp(ctx, wallet.ID, 5000) // ₹50
+		svc.TopUp(ctx, wallet.ID, 5000, "topup-1") // ₹50
 
 		_, _, err := svc.Deduct(ctx, wallet.ID, 10000, "idem-2") // ₹100
 		assert.ErrorIs(t, err, domain.ErrInsufficientBalance)
@@ -128,7 +155,7 @@ func TestWalletService_Deduct(t *testing.T) {
 
 	t.Run("exact balance", func(t *testing.T) {
 		wallet, _ := svc.CreateWallet(ctx, "ExactBal")
-		svc.TopUp(ctx, wallet.ID, 10000) // ₹100
+		svc.TopUp(ctx, wallet.ID, 10000, "topup-1") // ₹100
 
 		_, _, err := svc.Deduct(ctx, wallet.ID, 10000, "idem-exact") // ₹100
 		require.NoError(t, err)
@@ -139,7 +166,7 @@ func TestWalletService_Deduct(t *testing.T) {
 
 	t.Run("zero balance after deduct, second deduct fails", func(t *testing.T) {
 		wallet, _ := svc.CreateWallet(ctx, "ZeroBal")
-		svc.TopUp(ctx, wallet.ID, 10000)
+		svc.TopUp(ctx, wallet.ID, 10000, "topup-1")
 		svc.Deduct(ctx, wallet.ID, 10000, "idem-zb1")
 
 		_, _, err := svc.Deduct(ctx, wallet.ID, 10000, "idem-zb2")
@@ -173,7 +200,7 @@ func TestWalletService_Deduct_Idempotency(t *testing.T) {
 
 	t.Run("same key deducts only once", func(t *testing.T) {
 		wallet, _ := svc.CreateWallet(ctx, "Alice")
-		svc.TopUp(ctx, wallet.ID, 30000) // ₹300
+		svc.TopUp(ctx, wallet.ID, 30000, "topup-1") // ₹300
 
 		// First deduct with key "order-123"
 		txn1, isReplay1, err := svc.Deduct(ctx, wallet.ID, 10000, "order-123")
@@ -197,7 +224,7 @@ func TestWalletService_Deduct_Idempotency(t *testing.T) {
 
 	t.Run("different keys deduct separately", func(t *testing.T) {
 		wallet, _ := svc.CreateWallet(ctx, "Bob")
-		svc.TopUp(ctx, wallet.ID, 30000)
+		svc.TopUp(ctx, wallet.ID, 30000, "topup-1")
 
 		svc.Deduct(ctx, wallet.ID, 10000, "order-a")
 		svc.Deduct(ctx, wallet.ID, 10000, "order-b")
@@ -237,7 +264,7 @@ func TestWalletService_GetTransactions(t *testing.T) {
 
 	t.Run("topup and deduct appear in history", func(t *testing.T) {
 		wallet, _ := svc.CreateWallet(ctx, "Bob")
-		svc.TopUp(ctx, wallet.ID, 30000)
+		svc.TopUp(ctx, wallet.ID, 30000, "topup-1")
 		svc.Deduct(ctx, wallet.ID, 10000, "order-tx1")
 
 		txns, err := svc.GetTransactions(ctx, wallet.ID)
@@ -259,7 +286,7 @@ func TestWalletService_ConcurrentDeductions(t *testing.T) {
 
 	// Create wallet with ₹500 (50000 paise)
 	wallet, _ := svc.CreateWallet(ctx, "ConcurrentUser")
-	svc.TopUp(ctx, wallet.ID, 50000)
+	svc.TopUp(ctx, wallet.ID, 50000, "topup-1")
 
 	// Launch 10 goroutines, each trying to deduct ₹100 (10000 paise)
 	// Only 5 should succeed (balance = ₹500, deduction = ₹100 each)
@@ -303,7 +330,7 @@ func TestWalletService_ConcurrentSameIdempotencyKey(t *testing.T) {
 	ctx := context.Background()
 
 	wallet, _ := svc.CreateWallet(ctx, "IdempRaceUser")
-	svc.TopUp(ctx, wallet.ID, 50000) // ₹500
+	svc.TopUp(ctx, wallet.ID, 50000, "topup-1") // ₹500
 
 	var wg sync.WaitGroup
 	deductCount := 0
@@ -335,4 +362,3 @@ func TestWalletService_ConcurrentSameIdempotencyKey(t *testing.T) {
 	balance, _ := svc.GetBalance(ctx, wallet.ID)
 	assert.Equal(t, int64(40000), balance, "balance should reflect exactly one deduction")
 }
-
