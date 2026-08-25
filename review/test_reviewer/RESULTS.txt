@@ -1,0 +1,42 @@
+--- FAIL: TestBreak01_TopUpOverflow_MakesBalanceNegative (0.01s)
+    breaks_test.go:47: stored balance after 120 top-ups of 90000000000000000 paise: -7646744073709551616 paise
+    breaks_test.go:52: BREAK-01 CONFIRMED: wallet balance is NEGATIVE (-7646744073709551616 paise) after only successful top-ups; the 'never negative' invariant is not enforced anywhere in the data model
+    breaks_test.go:59: GET /wallets/:id/balance returns -7.646744073709552e+16 — a negative balance is served to clients
+--- FAIL: TestBreak02_TwoInstances_LostUpdate_DoubleSpend (0.00s)
+    breaks_test.go:122: successful deductions=2  stored balance=0 paise  ledger net=-10000 paise
+    breaks_test.go:125: BREAK-02 CONFIRMED: 2 deductions of ₹100 succeeded against a ₹100 wallet — two orders shipped, one payment collected
+    breaks_test.go:129: BREAK-02 CONFIRMED: balance (0 paise) != ledger net (-10000 paise) — the ledger is no longer reconcilable against the wallet
+--- FAIL: TestBreak03_TwoInstances_TopUpLost (0.00s)
+    breaks_test.go:167: stored balance=10000 paise  ledger net=60000 paise  (expected 60000)
+    breaks_test.go:172: BREAK-03 CONFIRMED: balance is 10000 paise, expected 60000. Ledger says 60000 paise. Either the customer's ₹500 top-up or the ₹100 debit was silently overwritten
+--- FAIL: TestBreak04_IdempotencyStoreWriteFailure_CausesDoubleDeduction (0.00s)
+    breaks_test.go:212: replay flag on retry=false  balance=30000 paise (expected 40000)
+    breaks_test.go:215: BREAK-04 CONFIRMED: one logical order ORD-1 was charged twice (balance 30000 paise, expected 40000). The service returned success both times and only logged a WARN when the idempotency record could not be persisted
+--- FAIL: TestBreak05_TwoInstances_SameIdempotencyKey_DoubleDeduction (0.00s)
+    breaks_test.go:272: replays=[false false] errs=[<nil> <nil>] balance=30000 paise  debit rows for ORD-SAME-KEY=2
+    breaks_test.go:275: BREAK-05 CONFIRMED: 2 DEBIT ledger rows carry the same idempotency key ORD-SAME-KEY (balance 30000 paise, expected 40000) — exactly-once is not guaranteed outside a single process
+--- FAIL: TestBreak06_SameKeyDifferentAmount_SilentlyReportsSuccess (0.00s)
+    breaks_test.go:317: status=200 message="Deduction already processed (idempotent replay)" transaction=<nil> balance=990000 paise
+    breaks_test.go:320: BREAK-06 CONFIRMED: POST /deduct with key ORD-42 and amount ₹5000 returned HTTP 200 "Deduction already processed (idempotent replay)" while only ₹100 was debited (balance 990000 paise). Key reuse with a different payload must be rejected (409/422), not reported as success
+    breaks_test.go:326: BREAK-06 (b) CONFIRMED: the replay response carries no transaction object — a retrying Order Service cannot recover the original transaction ID, so it cannot reconcile or attach the payment reference to the order
+--- FAIL: TestBreak07_CrashBetweenBalanceUpdateAndLedgerInsert_LosesMoney (0.00s)
+    breaks_test.go:367: recovered simulated crash: simulated crash between balance UPDATE and ledger INSERT (chi's middleware.Recoverer does exactly this in production)
+    breaks_test.go:375: after crash: balance=40000 paise  ledger net=50000 paise
+    breaks_test.go:378: BREAK-07 CONFIRMED: balance 40000 paise vs ledger net 50000 paise — ₹100.00 was debited with no ledger entry. The audit trail can never explain the missing money
+    breaks_test.go:392: BREAK-07 (b) CONFIRMED: the retry of ORD-CRASH was NOT treated as a replay and debited again (balance now 30000 paise) — one order, two charges, one ledger row
+--- FAIL: TestBreak08_TopUpIsNotIdempotent (0.00s)
+    breaks_test.go:413: balance=100000 paise  credit rows=2
+    breaks_test.go:416: BREAK-08 CONFIRMED: a duplicated ₹500 top-up credited the wallet twice (balance 100000 paise, 2 ledger rows). /topup accepts no Idempotency-Key and the ledger's reference_id is a fresh random UUID per call (internal/service/wallet_service.go:147), so duplicates are undetectable after the fact
+--- FAIL: TestBreak09_LedgerAcceptsDuplicatePrimaryKeyAndReference (0.00s)
+    breaks_test.go:451: second insert err=<nil>  rows=2
+    breaks_test.go:453: BREAK-09 CONFIRMED: the ledger accepted a second row with the same primary key ("txn-duplicate") and the same reference_id ("ORD-1"). Nothing in the model prevents duplicate or conflicting ledger entries — no PK, no UNIQUE(wallet_id, reference_id), no append-only enforcement beyond convention
+--- FAIL: TestBreak10_MutexMapGrowsFromNonexistentWallets (0.02s)
+    breaks_test.go:484: mutex entries retained after 20000 failed deducts against nonexistent wallets: 20000
+    breaks_test.go:488: BREAK-10 CONFIRMED: 20000 mutexes are retained for wallets that never existed. The map is keyed on caller-supplied path input, is populated before the existence check, and is never pruned
+--- FAIL: TestBreak11_IdempotencyRecordsNeverExpire_AndRestartLosesAllMoney (0.00s)
+    breaks_test.go:531: idempotency record persisted with CreatedAt=2026-08-25 10:49:32.631358 +0530 IST m=+0.043491168 and no expiry field is ever consulted
+    breaks_test.go:532: BREAK-11 CONFIRMED: idempotency records carry CreatedAt but nothing reads it — no TTL, no sweeper, no bound. Retention grows linearly with lifetime order volume
+    breaks_test.go:540: BREAK-11 (b) CONFIRMED: storage is process memory only (cmd/api/main.go:39-41). A pod restart destroys every wallet balance and the entire ledger. Deliverable #2 of the assignment (DB schema / data model with sensible constraints) has no implementation behind it
+FAIL
+FAIL	github.com/walletservice/review/test_reviewer	0.540s
+FAIL
